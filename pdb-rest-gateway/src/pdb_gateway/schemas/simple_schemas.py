@@ -16,5 +16,6 @@ class SessionStatus(str, Enum):
     """Debugging session status."""
     ACTIVE = "active"
     PAUSED = "paused"
+    RUNNING = "running"  # Execution in progress, command sent but not yet complete
     TERMINATED = "terminated"
     ERROR = "error"

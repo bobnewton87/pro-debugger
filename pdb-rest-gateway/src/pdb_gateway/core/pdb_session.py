@@ -136,6 +136,14 @@ class PdbSession:
         self._lock = threading.Lock()
         self._pdb_ready_event = threading.Event()  # Signals when pdb is waiting for input
 
+        # File persistence for large output (100MB threshold)
+        self._output_dir = Path.home() / ".claude" / "pdb-output"
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        self._output_file = self._output_dir / f"{session_id}_{time.strftime('%Y%m%d_%H%M%S')}.log"
+        self._file_handle = None
+        self._bytes_written_to_file = 0
+        self._PERSIST_THRESHOLD = 100 * 1024 * 1024  # 100MB
+
     def _debug(self, msg: str):
         """Write debug message to output buffer if debug mode enabled."""
         if DEBUG_MODE:
@@ -419,18 +427,27 @@ class PdbSession:
 
     def _execute_single_step(self, step_type: StepType,
                               line_number: Optional[int] = None) -> Dict[str, Any]:
-        """Execute a single stepping operation with robust termination detection."""
+        """Execute a single stepping operation - NON-BLOCKING.
+
+        Sends command to pdb and returns immediately with current output.
+        Caller should poll get_status() to check when command completes.
+        """
         try:
             with self._lock:
+                # Get current location before command
+                current_file = self.current_file or "(starting)"
+                current_line = self.current_line or 0
+                current_function = self.current_function or "<module>"
+
                 # Check if session already terminated
                 if self.status == SessionStatus.TERMINATED:
                     return {
                         "success": True,
-                        "current_file": self.current_file,
-                        "current_line": self.current_line,
-                        "current_function": self.current_function,
-                        "status": self.status.value,
-                        "output": "Session already terminated"
+                        "status": "terminated",
+                        "file": current_file,
+                        "line": current_line,
+                        "function": current_function,
+                        "output": self.tail(30) or "(session ended)"
                     }
 
                 if step_type == StepType.NEXT:
@@ -446,53 +463,39 @@ class PdbSession:
                 else:
                     raise ValueError(f"Unknown step type: {step_type}")
 
-                # Mark position before sending command
-                self._mark_output_position()
+                # Get output before sending command (what we have so far)
+                recent_output = self.tail(30) or "(awaiting output)"
 
                 # Clear event before sending command (pdb will set it when ready for next input)
                 self._pdb_ready_event.clear()
 
-                # Send command to debugger
+                # Send command to debugger - DON'T WAIT
                 self.command_queue.put(command)
 
-                # Wait for pdb with robust termination detection
-                prompt_detected = self._wait_for_pdb_ready(timeout=30.0)
-
-                # Check if debug thread died (program completed or error)
-                if self.debug_thread and not self.debug_thread.is_alive():
-                    self.status = SessionStatus.TERMINATED
-                    self._debug("Debug thread terminated - program completed")
-
-                # Update state
-                self._update_current_location()
+                # Set status to RUNNING and return immediately
+                self.status = SessionStatus.RUNNING
                 self._update_activity()
 
-                # Get output
-                output = self._get_recent_output()
+                self.logger.log_step_operation(self.session_id, step_type.value, 1,
+                                               {"status": "running", "command": command})
 
-                result = {
+                return {
                     "success": True,
-                    "current_file": self.current_file,
-                    "current_line": self.current_line,
-                    "current_function": self.current_function,
-                    "status": self.status.value,
-                    "output": output
+                    "status": "running",
+                    "command": command,
+                    "file": current_file,
+                    "line": current_line,
+                    "function": current_function,
+                    "output": recent_output
                 }
-
-                # Include watch values if any watches are set and session still active
-                if self.watchlist and self.status != SessionStatus.TERMINATED:
-                    result["watch_values"] = self._evaluate_watches()
-
-                self.logger.log_step_operation(self.session_id, step_type.value, 1, result)
-                return result
 
         except Exception as e:
             return {
                 "success": False,
-                "current_file": None,
-                "current_line": None,
-                "current_function": None,
-                "status": self.status.value,
+                "status": "error",
+                "file": self.current_file or "(unknown)",
+                "line": self.current_line or 0,
+                "function": self.current_function or "(unknown)",
                 "output": f"Step error: {str(e)}"
             }
 
@@ -840,6 +843,95 @@ class PdbSession:
         """Get debugging output."""
         return self.output_buffer.getvalue()
 
+    def get_status(self) -> Dict[str, Any]:
+        """Non-blocking status check.
+
+        Returns current execution state without blocking.
+        Use this to poll for when pdb is ready for next command.
+        Always includes recent output - never returns empty/null values.
+        """
+        # Check if debug thread died
+        if self.debug_thread and not self.debug_thread.is_alive():
+            self.status = SessionStatus.TERMINATED
+
+        # Check if pdb is waiting for input (means it paused at breakpoint or step)
+        if self.status == SessionStatus.RUNNING and self._pdb_ready_event.is_set():
+            self.status = SessionStatus.PAUSED
+            # Update location now that we're paused
+            self._update_current_location()
+
+        # Always provide meaningful values, never None
+        recent_output = self.tail(30) or "(no output yet)"
+
+        return {
+            "status": self.status.value,
+            "file": self.current_file or "(unknown)",
+            "line": self.current_line or 0,
+            "function": self.current_function or "<module>",
+            "output": recent_output
+        }
+
+    def tail(self, n: int = 30) -> str:
+        """Get last n lines from buffer (like tail -n).
+
+        Non-blocking - returns whatever is currently in buffer.
+        """
+        current_pos = self.output_buffer.tell()
+        self.output_buffer.seek(0)
+        content = self.output_buffer.read()
+        self.output_buffer.seek(current_pos)  # Restore position
+
+        if content:
+            lines = content.rstrip('\n').split('\n')
+            return '\n'.join(lines[-n:])
+        return ""
+
+    def interrupt(self) -> Dict[str, Any]:
+        """Interrupt running execution.
+
+        Requests pdb to pause at next opportunity.
+        """
+        if self.status != SessionStatus.RUNNING:
+            return {"success": False, "error": f"Not running (status={self.status.value})"}
+
+        try:
+            # Signal pdb to stop at next trace event by setting trace
+            if self.pdb_instance:
+                # Force a break by setting the trace function
+                self.pdb_instance.set_trace()
+
+            return {"success": True, "message": "Interrupt requested. Poll status to confirm paused."}
+
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def _persist_if_needed(self):
+        """Dump buffer to file if over 100MB threshold.
+
+        Called automatically during output reads.
+        """
+        current_size = self.output_buffer.tell()
+
+        if current_size >= self._PERSIST_THRESHOLD:
+            self._debug(f"Buffer size {current_size} exceeds threshold, persisting to file")
+
+            # Open file if not already
+            if self._file_handle is None:
+                self._file_handle = open(self._output_file, 'a', encoding='utf-8', buffering=65536)
+
+            # Write entire buffer to file
+            self.output_buffer.seek(0)
+            content = self.output_buffer.read()
+            self._file_handle.write(content)
+            self._file_handle.flush()
+            self._bytes_written_to_file += len(content.encode('utf-8'))
+
+            # Reset StringIO buffer
+            self.output_buffer = StringIO()
+            self._last_output_position = 0
+
+            self._debug(f"Persisted {len(content)} chars to {self._output_file}")
+
     def get_session_info(self) -> Dict[str, Any]:
         """Get session information."""
         return {
@@ -959,7 +1051,10 @@ class PdbSession:
         start_pos = getattr(self, '_last_output_position', 0)
         if start_pos < end_pos:
             self.output_buffer.seek(start_pos)
-            return self.output_buffer.read(end_pos - start_pos)
+            output = self.output_buffer.read(end_pos - start_pos)
+            # Check if we need to persist to file
+            self._persist_if_needed()
+            return output
         return ""
 
     def _get_all_output(self) -> str:

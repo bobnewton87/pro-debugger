@@ -187,34 +187,114 @@ class PdbMCPServer:
                         },
                         "required": ["session_id", "action"]
                     }
+                ),
+                Tool(
+                    name="pdb_status",
+                    description="Poll the current status of a debugging session. Use this to check if execution is running, paused, or terminated. Returns status, current location, and output buffer sizes.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"}
+                        },
+                        "required": ["session_id"]
+                    }
+                ),
+                Tool(
+                    name="pdb_get_output",
+                    description="Get output from the debugging session on-demand. Returns the last N lines from the output buffer.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"},
+                            "lines": {
+                                "type": "integer",
+                                "description": "Number of lines to return (default: 30)"
+                            }
+                        },
+                        "required": ["session_id"]
+                    }
+                ),
+                Tool(
+                    name="pdb_interrupt",
+                    description="Interrupt a running debugging session. Use this to pause execution when the session is in RUNNING state.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"}
+                        },
+                        "required": ["session_id"]
+                    }
                 )
             ]
         
         @self.server.call_tool()
         async def handle_call_tool(name: str, arguments: dict) -> list[TextContent]:
-            """Handle tool execution."""
+            """Handle tool execution - returns plain text, not JSON."""
             try:
                 result = await self._execute_tool(name, arguments)
-                return [
-                    TextContent(
-                        type="text",
-                        text=json.dumps(result, indent=2)
-                    )
-                ]
+                # Format as plain text with real newlines
+                text = self._format_result(name, result)
+                return [TextContent(type="text", text=text)]
             except Exception as e:
-                error_result = {
-                    "success": False,
-                    "error": str(e),
-                    "tool": name,
-                    "arguments": arguments
-                }
-                return [
-                    TextContent(
-                        type="text", 
-                        text=json.dumps(error_result, indent=2)
-                    )
-                ]
+                return [TextContent(type="text", text=f"Error: {e}")]
     
+    def _format_result(self, tool_name: str, result: dict) -> str:
+        """Format tool result as clean plain text with real newlines."""
+        # Tools that primarily return pdb output - show output prominently
+        if tool_name in ("pdb_execute", "pdb_get_output"):
+            return result.get("output", "(no output)")
+
+        if tool_name == "pdb_status":
+            status = result.get("status", "unknown")
+            loc = f"{result.get('file', '?')}:{result.get('line', '?')} in {result.get('function', '?')}"
+            output = result.get("output", "")
+            return f"[{status}] {loc}\n\n{output}"
+
+        if tool_name == "pdb_step":
+            status = result.get("status", "unknown")
+            cmd = result.get("command", "?")
+            loc = f"{result.get('file', '?')}:{result.get('line', '?')}"
+            output = result.get("output", "")
+            return f"[{status}] {cmd} @ {loc}\n\n{output}"
+
+        if tool_name == "pdb_start_session":
+            sid = result.get("session_id", "?")
+            status = result.get("status", "unknown")
+            output = result.get("output", "")
+            return f"Session: {sid}\nStatus: {status}\n\n{output}"
+
+        if tool_name == "pdb_inspect":
+            expr = result.get("expression", "?")
+            val = result.get("value", "?")
+            typ = result.get("type", "?")
+            return f"{expr} = {val}  ({typ})"
+
+        if tool_name == "pdb_set_breakpoint":
+            return result.get("breakpoint", "breakpoint set")
+
+        if tool_name == "pdb_list_sessions":
+            return result.get("sessions", "(no sessions)")
+
+        if tool_name == "pdb_terminate_session":
+            return f"Terminated: {result.get('terminated', '?')}"
+
+        if tool_name == "pdb_watch":
+            for key in ("watch", "watches", "values", "error"):
+                if key in result:
+                    return result[key]
+            return str(result)
+
+        if tool_name == "pdb_interrupt":
+            if "interrupt" in result:
+                return result["interrupt"]
+            return result.get("error", "interrupt failed")
+
+        # Fallback: simple key=value format
+        lines = []
+        for k, v in result.items():
+            lines.append(f"{k}: {v}")
+        return "\n".join(lines)
+
     async def _execute_tool(self, name: str, arguments: dict) -> dict:
         """Execute a debugging tool."""
         if name == "pdb_start_session":
@@ -233,6 +313,12 @@ class PdbMCPServer:
             return await self._terminate_session(arguments)
         elif name == "pdb_watch":
             return await self._watch(arguments)
+        elif name == "pdb_status":
+            return await self._status(arguments)
+        elif name == "pdb_get_output":
+            return await self._get_output(arguments)
+        elif name == "pdb_interrupt":
+            return await self._interrupt(arguments)
         else:
             raise ValueError(f"Unknown tool: {name}")
     
@@ -260,32 +346,31 @@ class PdbMCPServer:
         session = self.session_manager.get_session(result["session_id"])
         debug_result = session.start_debugging()
 
+        # Get initial output
+        initial_output = session.tail(30) or "(starting debugger...)"
+
         return {
-            "success": True,
             "session_id": result["session_id"],
             "status": session.status.value,
-            "message": debug_result["message"],
-            "target_file": args["target_file"]
+            "file": args["target_file"],
+            "output": initial_output
         }
     
     async def _set_breakpoint(self, args: dict) -> dict:
         """Set breakpoint."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
-            return {"success": False, "error": "Session not found"}
-        
+            return {"error": "Session not found"}
+
         result = session.set_breakpoint(
             filename=args["filename"],
             line_number=args["line_number"],
             condition=args.get("condition"),
             remove=args.get("remove", False)
         )
-        
-        return {
-            "success": result["success"],
-            "message": result["message"],
-            "breakpoint_id": result.get("breakpoint_id")
-        }
+
+        action = "removed" if args.get("remove") else "set"
+        return {"breakpoint": f"{args['filename']}:{args['line_number']} {action}"}
     
     async def _step(self, args: dict) -> dict:
         """Step through code."""
@@ -296,129 +381,122 @@ class PdbMCPServer:
         step_type = StepType(args["step_type"])
         result = session.step(step_type, args.get("count", 1))
 
-        response = {
-            "success": result["success"],
-            "current_file": result.get("current_file"),
-            "current_line": result.get("current_line"),
-            "status": result.get("status"),
-            "output": result.get("output")
-        }
-
-        # Include watch values if present
-        if "watch_values" in result:
-            response["watch_values"] = result["watch_values"]
-
-        # Include debug info if present
-        for key in result:
-            if key.startswith("_debug"):
-                response[key] = result[key]
-
-        return response
+        # Pass through clean result directly
+        return result
     
     async def _inspect(self, args: dict) -> dict:
         """Inspect variable."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
-            return {"success": False, "error": "Session not found"}
-        
+            return {"error": "Session not found"}
+
         result = session.inspect(args["expression"])
-        
+
         return {
-            "success": result["success"],
             "expression": result["expression"],
-            "value": result["value"],
-            "type_name": result["type_name"]
+            "value": result.get("value", "(unknown)"),
+            "type": result.get("type_name", "unknown")
         }
     
     async def _execute_command(self, args: dict) -> dict:
         """Execute PDB command."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
-            return {"success": False, "error": "Session not found"}
-        
+            return {"error": "Session not found"}
+
         result = session.execute_command(args["command"])
-        
-        return {
-            "success": result["success"],
-            "command": result["command"],
-            "output": result["output"]
-        }
+
+        return {"output": result.get("output", "(no output)")}
     
     async def _list_sessions(self) -> dict:
         """List sessions."""
         sessions = self.session_manager.list_sessions()
-        return {
-            "success": True,
-            "sessions": sessions,
-            "count": len(sessions)
-        }
+        if not sessions:
+            return {"sessions": "(no active sessions)"}
+        # Format sessions cleanly
+        formatted = []
+        for s in sessions:
+            formatted.append(f"{s['session_id'][:8]}... | {s['status']} | {s['target_file']}")
+        return {"sessions": "\n".join(formatted)}
     
     async def _terminate_session(self, args: dict) -> dict:
         """Terminate session."""
         result = self.session_manager.terminate_session(args["session_id"])
-        return {
-            "success": result["success"],
-            "message": result["message"]
-        }
+        return {"terminated": args["session_id"][:8] + "..."}
 
     async def _watch(self, args: dict) -> dict:
         """Manage watch expressions."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
-            return {"success": False, "error": "Session not found"}
+            return {"error": "Session not found"}
 
         action = args["action"]
         expression = args.get("expression")
 
         if action == "add":
             if not expression:
-                return {"success": False, "error": "Expression required for add action"}
-            result = session.add_watch(expression)
-            return {
-                "success": result["success"],
-                "message": result["message"],
-                "watch_id": result.get("watch_id"),
-                "action": result.get("action")
-            }
+                return {"error": "Expression required"}
+            session.add_watch(expression)
+            return {"watch": f"added '{expression}'"}
 
         elif action == "remove":
             if not expression:
-                return {"success": False, "error": "Expression required for remove action"}
-            result = session.remove_watch(expression)
-            return {
-                "success": result["success"],
-                "message": result["message"],
-                "watch_id": result.get("watch_id"),
-                "action": result.get("action")
-            }
+                return {"error": "Expression required"}
+            session.remove_watch(expression)
+            return {"watch": f"removed '{expression}'"}
 
         elif action == "list":
             result = session.list_watches()
-            return {
-                "success": result["success"],
-                "watches": result.get("watches", []),
-                "count": result.get("count", 0)
-            }
+            watches = result.get("watches", [])
+            if not watches:
+                return {"watches": "(none)"}
+            return {"watches": ", ".join(w["expression"] for w in watches)}
 
         elif action == "clear":
             result = session.clear_watches()
-            return {
-                "success": result["success"],
-                "message": result["message"],
-                "cleared_count": result.get("cleared_count", 0)
-            }
+            return {"watches": f"cleared {result.get('cleared_count', 0)}"}
 
         elif action == "values":
             result = session.get_watch_values()
-            return {
-                "success": result["success"],
-                "values": result.get("values", {}),
-                "count": result.get("count", 0)
-            }
+            values = result.get("values", {})
+            if not values:
+                return {"values": "(no watches)"}
+            formatted = [f"{k} = {v}" for k, v in values.items()]
+            return {"values": "\n".join(formatted)}
 
         else:
-            return {"success": False, "error": f"Unknown action: {action}"}
-    
+            return {"error": f"Unknown action: {action}"}
+
+    async def _status(self, args: dict) -> dict:
+        """Get session status (non-blocking poll)."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return {"success": False, "error": "Session not found"}
+
+        # Pass through clean result directly
+        return session.get_status()
+
+    async def _get_output(self, args: dict) -> dict:
+        """Get output from session on-demand."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return {"success": False, "error": "Session not found"}
+
+        lines = args.get("lines", 30)
+        output = session.tail(lines) or "(no output yet)"
+        return {"output": output}
+
+    async def _interrupt(self, args: dict) -> dict:
+        """Interrupt running execution."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return {"error": "Session not found"}
+
+        result = session.interrupt()
+        if result.get("success"):
+            return {"interrupt": "requested - poll status to confirm"}
+        return {"error": result.get("error", "interrupt failed")}
+
     async def run(self):
         """Run the MCP server."""
         if not MCP_AVAILABLE:
