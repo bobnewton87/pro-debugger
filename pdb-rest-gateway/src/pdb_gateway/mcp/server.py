@@ -32,16 +32,25 @@ class PdbMCPServer:
                     "properties": {
                         "target_file": {
                             "type": "string",
-                            "description": "Python file to debug"
+                            "description": "Python file to debug (or module path if module=true)"
                         },
                         "args": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "Command line arguments for the script"
+                            "description": "Command line arguments"
                         },
                         "working_directory": {
                             "type": "string",
-                            "description": "Working directory for the script"
+                            "description": "Working directory"
+                        },
+                        "python_path": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Directories to add to PYTHONPATH/sys.path"
+                        },
+                        "module": {
+                            "type": "boolean",
+                            "description": "If true, treat target_file as a module path (like python -m)"
                         },
                         "environment": {
                             "type": "object",

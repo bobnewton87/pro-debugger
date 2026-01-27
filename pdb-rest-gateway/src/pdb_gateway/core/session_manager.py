@@ -19,34 +19,38 @@ class SessionManager:
         self._lock = Lock()
     
     def create_session(self, target_file: str, args: Optional[List[str]] = None,
-                      working_directory: Optional[str] = None, 
-                      environment: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+                      working_directory: Optional[str] = None,
+                      environment: Optional[Dict[str, str]] = None,
+                      python_path: Optional[List[str]] = None,
+                      module: bool = False) -> Dict[str, str]:
         """Create a new debugging session."""
         with self._lock:
             # Check session limit
             self._cleanup_expired_sessions()
-            
+
             if len(self.sessions) >= self.max_sessions:
                 # Remove oldest inactive session
                 self._remove_oldest_inactive_session()
-            
+
             if len(self.sessions) >= self.max_sessions:
                 raise RuntimeError(f"Maximum number of sessions ({self.max_sessions}) reached")
-            
+
             # Generate unique session ID
             session_id = str(uuid.uuid4())
-            
+
             # Create new session
             session = PdbSession(
                 session_id=session_id,
                 target_file=target_file,
                 args=args,
                 working_directory=working_directory,
-                environment=environment
+                environment=environment,
+                python_path=python_path,
+                module=module
             )
-            
+
             self.sessions[session_id] = session
-            
+
             return {
                 "session_id": session_id,
                 "status": session.status.value,

@@ -10,8 +10,23 @@ from typing import Any, Dict, List, Optional, Sequence
 # Add src to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
-from pdb_gateway.core.session_manager import SessionManager
-from pdb_gateway.schemas.simple_schemas import StepType
+# Debug diagnostics - output to stderr so they appear in Claude Code logs
+print(f"[PDB-MCP] Python executable: {sys.executable}", file=sys.stderr)
+print(f"[PDB-MCP] Python version: {sys.version}", file=sys.stderr)
+print(f"[PDB-MCP] Working directory: {os.getcwd()}", file=sys.stderr)
+
+# Test critical imports that might fail in different environments
+_CRITICAL_IMPORTS = ['pytz', 'numpy', 'pandas', 'pandas_market_calendars']
+for _pkg in _CRITICAL_IMPORTS:
+    try:
+        __import__(_pkg)
+        print(f"[PDB-MCP] {_pkg}: OK", file=sys.stderr)
+    except ImportError as e:
+        print(f"[PDB-MCP] {_pkg}: FAILED - {e}", file=sys.stderr)
+del _CRITICAL_IMPORTS, _pkg
+
+from src.pdb_gateway.core.session_manager import SessionManager
+from src.pdb_gateway.schemas.simple_schemas import StepType
 
 # Try importing MCP - fall back to basic implementation if not available
 try:
@@ -25,10 +40,12 @@ try:
         ListToolsResult,
         Tool,
         TextContent,
+        ServerCapabilities,
+        ToolsCapability,
     )
     MCP_AVAILABLE = True
 except ImportError:
-    print("⚠️  MCP library not available. Run: pip install mcp")
+    print("[WARN] MCP library not available. Run: pip install mcp")
     MCP_AVAILABLE = False
 
 
@@ -56,7 +73,7 @@ class PdbMCPServer:
                         "properties": {
                             "target_file": {
                                 "type": "string",
-                                "description": "Python file to debug"
+                                "description": "Python file to debug (or module path if module=true)"
                             },
                             "args": {
                                 "type": "array",
@@ -64,8 +81,17 @@ class PdbMCPServer:
                                 "description": "Command line arguments"
                             },
                             "working_directory": {
-                                "type": "string", 
+                                "type": "string",
                                 "description": "Working directory"
+                            },
+                            "python_path": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Directories to add to PYTHONPATH/sys.path"
+                            },
+                            "module": {
+                                "type": "boolean",
+                                "description": "If true, treat target_file as a module path (like python -m)"
                             }
                         },
                         "required": ["target_file"]
@@ -141,6 +167,26 @@ class PdbMCPServer:
                         },
                         "required": ["session_id"]
                     }
+                ),
+                Tool(
+                    name="pdb_watch",
+                    description="Manage watch expressions to track variables step-by-step. Actions: add (add expression to watchlist), remove (remove expression), list (show all watches), clear (remove all watches), values (get current values of all watched expressions). Watch values are also automatically included in pdb_step output.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["add", "remove", "list", "clear", "values"],
+                                "description": "Action to perform: add/remove expression, list all watches, clear all, or get current values"
+                            },
+                            "expression": {
+                                "type": "string",
+                                "description": "Expression to watch (required for add/remove actions)"
+                            }
+                        },
+                        "required": ["session_id", "action"]
+                    }
                 )
             ]
         
@@ -185,20 +231,35 @@ class PdbMCPServer:
             return await self._list_sessions()
         elif name == "pdb_terminate_session":
             return await self._terminate_session(arguments)
+        elif name == "pdb_watch":
+            return await self._watch(arguments)
         else:
             raise ValueError(f"Unknown tool: {name}")
     
     async def _start_session(self, args: dict) -> dict:
         """Start debugging session."""
+        # Build environment with PYTHONPATH if provided
+        environment = {}
+        python_path = args.get("python_path", [])
+        if python_path:
+            existing_path = os.environ.get("PYTHONPATH", "")
+            new_path = os.pathsep.join(python_path)
+            if existing_path:
+                new_path = new_path + os.pathsep + existing_path
+            environment["PYTHONPATH"] = new_path
+
         result = self.session_manager.create_session(
             target_file=args["target_file"],
             args=args.get("args"),
-            working_directory=args.get("working_directory", os.getcwd())
+            working_directory=args.get("working_directory", os.getcwd()),
+            environment=environment,
+            python_path=python_path,
+            module=args.get("module", False)
         )
-        
+
         session = self.session_manager.get_session(result["session_id"])
         debug_result = session.start_debugging()
-        
+
         return {
             "success": True,
             "session_id": result["session_id"],
@@ -231,16 +292,28 @@ class PdbMCPServer:
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return {"success": False, "error": "Session not found"}
-        
+
         step_type = StepType(args["step_type"])
         result = session.step(step_type, args.get("count", 1))
-        
-        return {
+
+        response = {
             "success": result["success"],
             "current_file": result.get("current_file"),
             "current_line": result.get("current_line"),
-            "status": result.get("status")
+            "status": result.get("status"),
+            "output": result.get("output")
         }
+
+        # Include watch values if present
+        if "watch_values" in result:
+            response["watch_values"] = result["watch_values"]
+
+        # Include debug info if present
+        for key in result:
+            if key.startswith("_debug"):
+                response[key] = result[key]
+
+        return response
     
     async def _inspect(self, args: dict) -> dict:
         """Inspect variable."""
@@ -287,11 +360,69 @@ class PdbMCPServer:
             "success": result["success"],
             "message": result["message"]
         }
+
+    async def _watch(self, args: dict) -> dict:
+        """Manage watch expressions."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return {"success": False, "error": "Session not found"}
+
+        action = args["action"]
+        expression = args.get("expression")
+
+        if action == "add":
+            if not expression:
+                return {"success": False, "error": "Expression required for add action"}
+            result = session.add_watch(expression)
+            return {
+                "success": result["success"],
+                "message": result["message"],
+                "watch_id": result.get("watch_id"),
+                "action": result.get("action")
+            }
+
+        elif action == "remove":
+            if not expression:
+                return {"success": False, "error": "Expression required for remove action"}
+            result = session.remove_watch(expression)
+            return {
+                "success": result["success"],
+                "message": result["message"],
+                "watch_id": result.get("watch_id"),
+                "action": result.get("action")
+            }
+
+        elif action == "list":
+            result = session.list_watches()
+            return {
+                "success": result["success"],
+                "watches": result.get("watches", []),
+                "count": result.get("count", 0)
+            }
+
+        elif action == "clear":
+            result = session.clear_watches()
+            return {
+                "success": result["success"],
+                "message": result["message"],
+                "cleared_count": result.get("cleared_count", 0)
+            }
+
+        elif action == "values":
+            result = session.get_watch_values()
+            return {
+                "success": result["success"],
+                "values": result.get("values", {}),
+                "count": result.get("count", 0)
+            }
+
+        else:
+            return {"success": False, "error": f"Unknown action: {action}"}
     
     async def run(self):
         """Run the MCP server."""
         if not MCP_AVAILABLE:
-            print("❌ MCP library not available")
+            print("[ERROR] MCP library not available")
             return
         
         async with stdio_server() as (read_stream, write_stream):
@@ -301,9 +432,8 @@ class PdbMCPServer:
                 InitializationOptions(
                     server_name="pdb-gateway",
                     server_version="1.0.0",
-                    capabilities=self.server.get_capabilities(
-                        notification_options=None,
-                        experimental_capabilities={}
+                    capabilities=ServerCapabilities(
+                        tools=ToolsCapability()
                     )
                 )
             )
@@ -318,31 +448,31 @@ class SimpleMCPServer:
     
     async def run(self):
         """Run simple server."""
-        print("🔧 PDB Gateway (Fallback Mode)")
-        print("📚 Available in this session:")
-        print("   • Session management")
-        print("   • Breakpoint setting")
-        print("   • Code stepping")
-        print("   • Variable inspection")
-        print("\n⚡ MCP server functionality ready!")
-        print("💡 Install MCP library for full integration: pip install mcp")
-        
+        print("[PDB] PDB Gateway (Fallback Mode)")
+        print("[INFO] Available in this session:")
+        print("   - Session management")
+        print("   - Breakpoint setting")
+        print("   - Code stepping")
+        print("   - Variable inspection")
+        print("\n[READY] MCP server functionality ready!")
+        print("[TIP] Install MCP library for full integration: pip install mcp")
+
         # Keep alive
         try:
             while True:
                 await asyncio.sleep(1)
         except KeyboardInterrupt:
-            print("\n🛑 Server stopped")
+            print("\n[STOP] Server stopped")
 
 
 async def main():
     """Main entry point."""
     if MCP_AVAILABLE:
-        print("🚀 Starting PDB MCP Server...")
+        print("[START] Starting PDB MCP Server...")
         server = PdbMCPServer()
         await server.run()
     else:
-        print("⚠️  MCP not available, starting fallback server...")
+        print("[WARN] MCP not available, starting fallback server...")
         server = SimpleMCPServer()
         await server.run()
 
