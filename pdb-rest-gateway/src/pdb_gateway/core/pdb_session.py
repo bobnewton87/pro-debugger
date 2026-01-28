@@ -388,22 +388,31 @@ class PdbSession:
 
         Since pdb doesn't support 'step N' or 'next N' syntax, we loop
         to execute multiple steps when count > 1.
+
+        For CONTINUE: Returns immediately (non-blocking). Poll get_status().
+        For STEP/NEXT: Waits for each step, returns combined output.
         """
+        # Continue is non-blocking - return immediately
+        if step_type == StepType.CONTINUE:
+            return self._execute_single_step(step_type, line_number, wait_for_completion=False)
+
         # Commands that don't support count - only execute once
-        if step_type in [StepType.CONTINUE, StepType.RETURN, StepType.UNTIL]:
+        if step_type in [StepType.RETURN, StepType.UNTIL]:
             count = 1
 
         # Ensure count is at least 1
         count = max(1, count)
 
+        # Mark position at start to capture all output from all steps
+        self._mark_output_position()
+
         last_result = None
-        all_outputs = []
+        steps_executed = 0
 
         for i in range(count):
-            result = self._execute_single_step(step_type, line_number)
+            result = self._execute_single_step(step_type, line_number, wait_for_completion=True)
             last_result = result
-            if result.get("output"):
-                all_outputs.append(result["output"])
+            steps_executed = i + 1
 
             # Stop if session terminated or error
             if not result["success"]:
@@ -411,10 +420,11 @@ class PdbSession:
             if self.status == SessionStatus.TERMINATED:
                 break
 
-        # If we did multiple steps, combine the outputs
-        if last_result and count > 1:
-            last_result["output"] = "\n".join(all_outputs)
-            last_result["_steps_executed"] = i + 1
+        # Get all output from all steps
+        if last_result:
+            last_result["output"] = self._get_recent_output() or last_result.get("output", "")
+            if count > 1:
+                last_result["_steps_executed"] = steps_executed
 
         return last_result if last_result else {
             "success": False,
@@ -425,12 +435,69 @@ class PdbSession:
             "output": "No steps executed"
         }
 
-    def _execute_single_step(self, step_type: StepType,
-                              line_number: Optional[int] = None) -> Dict[str, Any]:
-        """Execute a single stepping operation - NON-BLOCKING.
+    def step_until_breakpoint(self, use_step: bool = False, max_steps: int = 10000) -> Dict[str, Any]:
+        """Step/next repeatedly until a breakpoint is hit or program terminates.
 
-        Sends command to pdb and returns immediately with current output.
-        Caller should poll get_status() to check when command completes.
+        Args:
+            use_step: If True, use 'step' (into functions). If False, use 'next' (over).
+            max_steps: Maximum steps before giving up.
+
+        Returns:
+            Result dict with accumulated output and final location.
+        """
+        step_type = StepType.STEP if use_step else StepType.NEXT
+
+        # Mark position to capture all output
+        self._mark_output_position()
+
+        steps_executed = 0
+        hit_breakpoint = False
+
+        for i in range(max_steps):
+            result = self._execute_single_step(step_type, wait_for_completion=True)
+            steps_executed = i + 1
+
+            if not result["success"]:
+                break
+
+            if self.status == SessionStatus.TERMINATED:
+                break
+
+            # Check if we hit a breakpoint by looking at output
+            recent = self._get_recent_output()
+            if "Breakpoint" in recent and "hit" in recent.lower():
+                hit_breakpoint = True
+                break
+
+            # Also check for breakpoint pattern in pdb output
+            if re.search(r'Breakpoint \d+,', recent):
+                hit_breakpoint = True
+                break
+
+        # Get all accumulated output
+        all_output = self._get_recent_output()
+
+        return {
+            "success": True,
+            "status": self.status.value,
+            "steps_executed": steps_executed,
+            "hit_breakpoint": hit_breakpoint,
+            "file": self.current_file or "(unknown)",
+            "line": self.current_line or 0,
+            "function": self.current_function or "<module>",
+            "output": all_output
+        }
+
+    def _execute_single_step(self, step_type: StepType,
+                              line_number: Optional[int] = None,
+                              wait_for_completion: bool = True) -> Dict[str, Any]:
+        """Execute a single stepping operation.
+
+        Args:
+            step_type: Type of step (next, step, continue, etc.)
+            line_number: Optional line number for 'until' command
+            wait_for_completion: If True, wait for pdb to complete and return output.
+                                If False, return immediately (for continue).
         """
         try:
             with self._lock:
@@ -447,7 +514,7 @@ class PdbSession:
                         "file": current_file,
                         "line": current_line,
                         "function": current_function,
-                        "output": self.tail(30) or "(session ended)"
+                        "output": "(session ended)"
                     }
 
                 if step_type == StepType.NEXT:
@@ -463,30 +530,67 @@ class PdbSession:
                 else:
                     raise ValueError(f"Unknown step type: {step_type}")
 
-                # Get output before sending command (what we have so far)
-                recent_output = self.tail(30) or "(awaiting output)"
+                # For non-waiting calls (continue), mark position to capture new output
+                # For waiting calls, caller is responsible for marking (to capture all steps)
+                if not wait_for_completion:
+                    self._mark_output_position()
 
                 # Clear event before sending command (pdb will set it when ready for next input)
                 self._pdb_ready_event.clear()
 
-                # Send command to debugger - DON'T WAIT
+                # Send command to debugger
                 self.command_queue.put(command)
 
-                # Set status to RUNNING and return immediately
+                # Set status to RUNNING
                 self.status = SessionStatus.RUNNING
                 self._update_activity()
 
+                # For continue, return immediately without waiting
+                if not wait_for_completion:
+                    self.logger.log_step_operation(self.session_id, step_type.value, 1,
+                                                   {"status": "running", "command": command})
+                    return {
+                        "success": True,
+                        "status": "running",
+                        "command": command,
+                        "file": current_file,
+                        "line": current_line,
+                        "function": current_function,
+                        "output": "(running...)"
+                    }
+
+                # Wait for pdb to be ready (command completed)
+                if not self._wait_for_pdb_ready(timeout=30.0):
+                    # Check if terminated
+                    if self.status == SessionStatus.TERMINATED:
+                        return {
+                            "success": True,
+                            "status": "terminated",
+                            "file": current_file,
+                            "line": current_line,
+                            "function": current_function,
+                            "output": self._get_recent_output() or "(terminated)"
+                        }
+
+                # Get only the NEW output from this command
+                new_output = self._get_recent_output()
+
+                # Update status
+                if self._pdb_ready_event.is_set():
+                    self.status = SessionStatus.PAUSED
+                    self._update_current_location()
+
                 self.logger.log_step_operation(self.session_id, step_type.value, 1,
-                                               {"status": "running", "command": command})
+                                               {"status": self.status.value, "command": command})
 
                 return {
                     "success": True,
-                    "status": "running",
+                    "status": self.status.value,
                     "command": command,
-                    "file": current_file,
-                    "line": current_line,
-                    "function": current_function,
-                    "output": recent_output
+                    "file": self.current_file or current_file,
+                    "line": self.current_line or current_line,
+                    "function": self.current_function or current_function,
+                    "output": new_output or f"({command})"
                 }
 
         except Exception as e:
@@ -848,7 +952,7 @@ class PdbSession:
 
         Returns current execution state without blocking.
         Use this to poll for when pdb is ready for next command.
-        Always includes recent output - never returns empty/null values.
+        Returns only NEW output since last command was sent.
         """
         # Check if debug thread died
         if self.debug_thread and not self.debug_thread.is_alive():
@@ -860,15 +964,26 @@ class PdbSession:
             # Update location now that we're paused
             self._update_current_location()
 
-        # Always provide meaningful values, never None
-        recent_output = self.tail(30) or "(no output yet)"
+        # Get only NEW output since last marked position (from last command)
+        new_output = self._get_recent_output()
+
+        # If no new output but we're paused/terminated, show a status message
+        if not new_output:
+            if self.status == SessionStatus.TERMINATED:
+                new_output = "(terminated)"
+            elif self.status == SessionStatus.PAUSED:
+                new_output = "(paused)"
+            elif self.status == SessionStatus.RUNNING:
+                new_output = "(running...)"
+            else:
+                new_output = "(no output)"
 
         return {
             "status": self.status.value,
             "file": self.current_file or "(unknown)",
             "line": self.current_line or 0,
             "function": self.current_function or "<module>",
-            "output": recent_output
+            "output": new_output
         }
 
     def tail(self, n: int = 30) -> str:

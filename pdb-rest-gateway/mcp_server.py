@@ -224,6 +224,25 @@ class PdbMCPServer:
                         },
                         "required": ["session_id"]
                     }
+                ),
+                Tool(
+                    name="pdb_step_until_breakpoint",
+                    description="Step through code line-by-line until a breakpoint is hit or program terminates. Unlike 'continue', this shows output for each line executed. Use 'use_step=true' to step INTO functions, or 'use_step=false' (default) to step OVER functions.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"},
+                            "use_step": {
+                                "type": "boolean",
+                                "description": "If true, step INTO functions. If false (default), step OVER functions."
+                            },
+                            "max_steps": {
+                                "type": "integer",
+                                "description": "Maximum steps before stopping (default: 10000)"
+                            }
+                        },
+                        "required": ["session_id"]
+                    }
                 )
             ]
         
@@ -289,6 +308,15 @@ class PdbMCPServer:
                 return result["interrupt"]
             return result.get("error", "interrupt failed")
 
+        if tool_name == "pdb_step_until_breakpoint":
+            status = result.get("status", "unknown")
+            steps = result.get("steps_executed", 0)
+            hit_bp = result.get("hit_breakpoint", False)
+            loc = f"{result.get('file', '?')}:{result.get('line', '?')}"
+            output = result.get("output", "")
+            header = f"[{status}] {steps} steps, breakpoint={'HIT' if hit_bp else 'not hit'} @ {loc}"
+            return f"{header}\n\n{output}"
+
         # Fallback: simple key=value format
         lines = []
         for k, v in result.items():
@@ -319,6 +347,8 @@ class PdbMCPServer:
             return await self._get_output(arguments)
         elif name == "pdb_interrupt":
             return await self._interrupt(arguments)
+        elif name == "pdb_step_until_breakpoint":
+            return await self._step_until_breakpoint(arguments)
         else:
             raise ValueError(f"Unknown tool: {name}")
     
@@ -496,6 +526,18 @@ class PdbMCPServer:
         if result.get("success"):
             return {"interrupt": "requested - poll status to confirm"}
         return {"error": result.get("error", "interrupt failed")}
+
+    async def _step_until_breakpoint(self, args: dict) -> dict:
+        """Step until breakpoint is hit."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return {"error": "Session not found"}
+
+        use_step = args.get("use_step", False)
+        max_steps = args.get("max_steps", 10000)
+
+        result = session.step_until_breakpoint(use_step=use_step, max_steps=max_steps)
+        return result
 
     async def run(self):
         """Run the MCP server."""
