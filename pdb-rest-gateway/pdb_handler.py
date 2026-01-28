@@ -99,8 +99,14 @@ class PdbHandler:
 
         output = session.tail(30) or "(starting...)"
         status = session.status.value
+        short_file = Path(args["target_file"]).name
 
-        return f"Session: {session_id}\nStatus: {status}\n\n{output}"
+        return f"""SESSION STARTED
+ID: {session_id}
+File: {short_file}
+Status: {status}
+
+{output}"""
 
     def _set_breakpoint(self, args: dict) -> str:
         """Set or remove breakpoint."""
@@ -145,7 +151,13 @@ class PdbHandler:
         func = result.get("function", "?")
         output = result.get("output", "")
 
-        return f"[{status}] {file}:{line} in {func}\n\n{output}"
+        # Format with short filename
+        short_file = Path(file).name if file != "?" else "?"
+
+        return f"""STATUS: {status}
+LOCATION: {short_file}:{line} in {func}()
+
+{output}"""
 
     def _inspect(self, args: dict) -> str:
         """Inspect variable."""
