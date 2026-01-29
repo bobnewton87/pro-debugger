@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python:*)",
+      "Bash(ls:*)",
+      "Bash(git add:*)",
+      "Skill(session-explorer)",
+      "mcp__pdb-debugger__pdb_set_breakpoint",
+      "mcp__pdb-debugger__pdb_watch",
+      "mcp__pdb-debugger__pdb_status",
+      "Bash(for sid in 04821f94 7b484a66 0091baba)",
+      "Bash(do echo \"=== $sid ===\")",
+      "Bash(done)"
+    ]
+  },
+  "enableAllProjectMcpServers": true,
+  "enabledMcpjsonServers": [
+    "git",
+    "fetch",
+    "github",
+    "firecrawl",
+    "morph",
+    "perplexity",
+    "nia",
+    "ast-grep",
+    "repoprompt",
+    "qlty",
+    "pdb-debugger",
+    "tree-sitter"
+  ]
+}

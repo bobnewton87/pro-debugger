@@ -1,12 +1,15 @@
 """Session manager for handling multiple debugging sessions."""
 
 import uuid
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Union
 from threading import Lock
 from datetime import datetime, timedelta
 
-from .pdb_session import PdbSession
+from .debugpy_session import DebugpySession
 from ..schemas.simple_schemas import SessionStatus
+
+# Type alias for session (debugpy-based)
+DebugSession = DebugpySession
 
 
 class SessionManager:
@@ -15,7 +18,7 @@ class SessionManager:
     def __init__(self, max_sessions: int = 10, session_timeout: int = 3600):
         self.max_sessions = max_sessions
         self.session_timeout = session_timeout  # seconds
-        self.sessions: Dict[str, PdbSession] = {}
+        self.sessions: Dict[str, DebugSession] = {}
         self._lock = Lock()
     
     def create_session(self, target_file: str, args: Optional[List[str]] = None,
@@ -39,7 +42,7 @@ class SessionManager:
             session_id = str(uuid.uuid4())
 
             # Create new session
-            session = PdbSession(
+            session = DebugSession(
                 session_id=session_id,
                 target_file=target_file,
                 args=args,
@@ -57,7 +60,7 @@ class SessionManager:
                 "message": f"Session created for {target_file}"
             }
     
-    def get_session(self, session_id: str) -> Optional[PdbSession]:
+    def get_session(self, session_id: str) -> Optional[DebugSession]:
         """Get a session by ID."""
         with self._lock:
             return self.sessions.get(session_id)

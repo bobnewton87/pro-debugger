@@ -8,8 +8,9 @@ import subprocess
 import queue
 import time
 import re
+from collections import deque
 from io import StringIO
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -135,6 +136,11 @@ class PdbSession:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._pdb_ready_event = threading.Event()  # Signals when pdb is waiting for input
+
+        # Background listener for async continue operations
+        self._continue_result: Optional[Dict[str, Any]] = None
+        self._continue_ready_event = threading.Event()
+        self._background_listener: Optional[threading.Thread] = None
 
         # File persistence for large output (100MB threshold)
         self._output_dir = Path.home() / ".claude" / "pdb-output"
@@ -330,7 +336,10 @@ class PdbSession:
 
                 if remove:
                     if breakpoint_id in self.breakpoints:
+                        self._pdb_ready_event.clear()
                         self.command_queue.put(f"clear {filename}:{line_number}")
+                        # Wait for pdb to process
+                        self._pdb_ready_event.wait(timeout=5.0)
                         del self.breakpoints[breakpoint_id]
                         self._update_activity()
                         self.logger.log_breakpoint_removed(self.session_id, filename, line_number)
@@ -355,7 +364,10 @@ class PdbSession:
                         if condition:
                             cmd += f" if {condition}"
 
+                    self._pdb_ready_event.clear()
                     self.command_queue.put(cmd)
+                    # Wait for pdb to process and be ready
+                    self._pdb_ready_event.wait(timeout=5.0)
 
                     self.breakpoints[breakpoint_id] = {
                         "filename": filename,
@@ -366,6 +378,8 @@ class PdbSession:
                     }
 
                     self._update_activity()
+                    # Mark output position so next command doesn't see breakpoint message
+                    self._mark_output_position()
                     self.logger.log_breakpoint_set(self.session_id, filename, line_number, condition, temporary)
 
                     return {
@@ -389,12 +403,13 @@ class PdbSession:
         Since pdb doesn't support 'step N' or 'next N' syntax, we loop
         to execute multiple steps when count > 1.
 
-        For CONTINUE: Returns immediately (non-blocking). Poll get_status().
+        For CONTINUE: Wait up to 1 second. If completes, return result.
+                      If not, return "running" and listen in background.
         For STEP/NEXT: Waits for each step, returns combined output.
         """
-        # Continue is non-blocking - return immediately
+        # Continue uses smart timeout - wait up to 1 second
         if step_type == StepType.CONTINUE:
-            return self._execute_single_step(step_type, line_number, wait_for_completion=False)
+            return self._execute_continue_with_timeout(line_number)
 
         # Commands that don't support count - only execute once
         if step_type in [StepType.RETURN, StepType.UNTIL]:
@@ -435,47 +450,92 @@ class PdbSession:
             "output": "No steps executed"
         }
 
-    def step_until_breakpoint(self, use_step: bool = False, max_steps: int = 10000) -> Dict[str, Any]:
-        """Step/next repeatedly until a breakpoint is hit or program terminates.
+    def step_until_breakpoint(self, use_step: bool = False, max_steps: int = 100) -> Dict[str, Any]:
+        """Step/next in batches until a breakpoint is hit, program terminates, or batch completes.
+
+        Returns after each batch so MCP doesn't block. Call repeatedly until hit_breakpoint=True
+        or status=terminated.
 
         Args:
             use_step: If True, use 'step' (into functions). If False, use 'next' (over).
-            max_steps: Maximum steps before giving up.
+            max_steps: Steps per batch (default 100). Keep small for responsiveness.
 
         Returns:
-            Result dict with accumulated output and final location.
+            Result dict with output from this batch. Check 'hit_breakpoint' and 'status'.
         """
         step_type = StepType.STEP if use_step else StepType.NEXT
+        command = "step" if use_step else "next"
 
-        # Mark position to capture all output
-        self._mark_output_position()
+        # Rolling window of last 30 lines for this batch
+        output_window: deque = deque(maxlen=30)
 
         steps_executed = 0
         hit_breakpoint = False
 
-        for i in range(max_steps):
-            result = self._execute_single_step(step_type, wait_for_completion=True)
-            steps_executed = i + 1
+        # Wait for pdb to be ready before starting (ensure clean state)
+        if not self._pdb_ready_event.wait(timeout=2.0):
+            # Check if already terminated
+            if self.debug_thread and not self.debug_thread.is_alive():
+                self.status = SessionStatus.TERMINATED
+                return {
+                    "success": True,
+                    "status": "terminated",
+                    "steps_executed": 0,
+                    "hit_breakpoint": False,
+                    "file": self.current_file or "(unknown)",
+                    "line": self.current_line or 0,
+                    "function": self.current_function or "<module>",
+                    "output": "(session ended)"
+                }
 
-            if not result["success"]:
+        for i in range(max_steps):
+            # Mark position to capture only this step's output
+            self._mark_output_position()
+
+            # Clear event and send command
+            self._pdb_ready_event.clear()
+            self.command_queue.put(command)
+            self.status = SessionStatus.RUNNING
+
+            # Wait for this step to complete (short timeout per step)
+            if not self._wait_for_pdb_ready(timeout=5.0):
+                if self.status == SessionStatus.TERMINATED:
+                    break
+                # Timeout on single step - something stuck, return what we have
                 break
 
+            steps_executed = i + 1
+
+            # Update location
+            if self._pdb_ready_event.is_set():
+                self.status = SessionStatus.PAUSED
+                self._update_current_location()
+
+            # Get output from this step
+            step_output = self._get_recent_output()
+            if step_output:
+                # Format output: replace bare "(Pdb)" prompt with "(Pdb) command"
+                lines = step_output.rstrip().split('\n')
+                for line in lines:
+                    if line.strip() == '(Pdb)':
+                        output_window.append(f"(Pdb) {command}")
+                    else:
+                        output_window.append(line)
+
+            # Check for termination
             if self.status == SessionStatus.TERMINATED:
                 break
 
-            # Check if we hit a breakpoint by looking at output
-            recent = self._get_recent_output()
-            if "Breakpoint" in recent and "hit" in recent.lower():
+            # Check if we hit a breakpoint by line number only
+            if self._is_at_breakpoint():
                 hit_breakpoint = True
                 break
 
-            # Also check for breakpoint pattern in pdb output
-            if re.search(r'Breakpoint \d+,', recent):
-                hit_breakpoint = True
-                break
+        # Build final output from rolling window
+        final_output = '\n'.join(output_window)
 
-        # Get all accumulated output
-        all_output = self._get_recent_output()
+        self.logger.log_step_operation(self.session_id, f"step_until_breakpoint({command})",
+                                       steps_executed, {"hit_breakpoint": hit_breakpoint})
 
         return {
             "success": True,
@@ -485,8 +545,169 @@ class PdbSession:
             "file": self.current_file or "(unknown)",
             "line": self.current_line or 0,
             "function": self.current_function or "<module>",
-            "output": all_output
+            "output": final_output
         }
+
+    def _is_at_breakpoint(self) -> bool:
+        """Check if current location matches any known breakpoint."""
+        if not self.current_file or not self.current_line:
+            return False
+
+        # Normalize current file path for comparison
+        current_path = Path(self.current_file).resolve() if self.current_file else None
+
+        for bp_id, bp_info in self.breakpoints.items():
+            bp_file = bp_info.get("filename", "")
+            bp_line = bp_info.get("line_number", 0)
+
+            # Check line number first (fast)
+            if bp_line != self.current_line:
+                continue
+
+            # Check file path (handle both absolute and relative)
+            bp_path = Path(bp_file)
+            if bp_path.is_absolute():
+                bp_path = bp_path.resolve()
+            else:
+                # Try to resolve relative path
+                bp_path = (Path(self.working_directory) / bp_file).resolve()
+
+            # Match by resolved path or by filename
+            if current_path and (current_path == bp_path or
+                                 current_path.name == Path(bp_file).name):
+                return True
+
+        return False
+
+    def _execute_continue_with_timeout(self, line_number: Optional[int] = None) -> Dict[str, Any]:
+        """Execute continue with smart 1-second timeout.
+
+        - Wait up to 1 second for completion
+        - If completes within 1s, return result immediately (no "running" message)
+        - If not, return "running" and start background listener
+        - Background listener updates _continue_result when done
+        """
+        try:
+            with self._lock:
+                current_file = self.current_file or "(starting)"
+                current_line = self.current_line or 0
+                current_function = self.current_function or "<module>"
+
+                if self.status == SessionStatus.TERMINATED:
+                    return {
+                        "success": True,
+                        "status": "terminated",
+                        "file": current_file,
+                        "line": current_line,
+                        "function": current_function,
+                        "output": "(session ended)"
+                    }
+
+                command = "continue"
+
+                # Mark position and clear events
+                self._mark_output_position()
+                self._pdb_ready_event.clear()
+                self._continue_ready_event.clear()
+                self._continue_result = None
+
+                # Echo just the command (pdb already outputs its prompt)
+                self.output_buffer.write(f"{command}\n")
+
+                # Send command to debugger
+                self.command_queue.put(command)
+                self.status = SessionStatus.RUNNING
+                self._update_activity()
+
+            # Wait up to 1 second outside lock
+            completed = self._pdb_ready_event.wait(timeout=1.0)
+
+            with self._lock:
+                if completed or self.status == SessionStatus.TERMINATED:
+                    # Completed within 1 second - return result immediately
+                    new_output = self._get_recent_output()
+
+                    if self._pdb_ready_event.is_set():
+                        self.status = SessionStatus.PAUSED
+                        self._update_current_location()
+
+                    self.logger.log_step_operation(self.session_id, "continue", 1,
+                                                   {"status": self.status.value, "command": command})
+
+                    return {
+                        "success": True,
+                        "status": self.status.value,
+                        "command": command,
+                        "file": self.current_file or current_file,
+                        "line": self.current_line or current_line,
+                        "function": self.current_function or current_function,
+                        "output": new_output or "(continued)"
+                    }
+                else:
+                    # Still running - start background listener
+                    self._start_background_listener()
+
+                    self.logger.log_step_operation(self.session_id, "continue", 1,
+                                                   {"status": "running", "command": command})
+
+                    return {
+                        "success": True,
+                        "status": "running",
+                        "command": command,
+                        "file": current_file,
+                        "line": current_line,
+                        "function": current_function,
+                        "output": "(running in background...)"
+                    }
+
+        except Exception as e:
+            return {
+                "success": False,
+                "status": "error",
+                "file": self.current_file or "(unknown)",
+                "line": self.current_line or 0,
+                "function": self.current_function or "(unknown)",
+                "output": f"Continue error: {str(e)}"
+            }
+
+    def _start_background_listener(self):
+        """Start background thread to listen for continue completion."""
+        if self._background_listener and self._background_listener.is_alive():
+            return  # Already running
+
+        def listener():
+            # Wait for pdb to be ready (no timeout - will complete when breakpoint hit or terminated)
+            self._pdb_ready_event.wait()
+
+            with self._lock:
+                new_output = self._get_recent_output()
+
+                if self._pdb_ready_event.is_set():
+                    self.status = SessionStatus.PAUSED
+                    self._update_current_location()
+
+                self._continue_result = {
+                    "success": True,
+                    "status": self.status.value,
+                    "file": self.current_file or "(unknown)",
+                    "line": self.current_line or 0,
+                    "function": self.current_function or "<module>",
+                    "output": new_output or "(completed)"
+                }
+                self._continue_ready_event.set()
+
+        self._background_listener = threading.Thread(target=listener, daemon=True)
+        self._background_listener.start()
+
+    def get_continue_result(self) -> Optional[Dict[str, Any]]:
+        """Get result from background continue if available.
+
+        Returns None if continue is still running, result dict if completed.
+        Non-blocking - call this to check if async continue finished.
+        """
+        if self._continue_ready_event.is_set():
+            return self._continue_result
+        return None
 
     def _execute_single_step(self, step_type: StepType,
                               line_number: Optional[int] = None,
@@ -530,13 +751,16 @@ class PdbSession:
                 else:
                     raise ValueError(f"Unknown step type: {step_type}")
 
-                # For non-waiting calls (continue), mark position to capture new output
+                # For non-waiting calls, mark position to capture new output
                 # For waiting calls, caller is responsible for marking (to capture all steps)
                 if not wait_for_completion:
                     self._mark_output_position()
 
                 # Clear event before sending command (pdb will set it when ready for next input)
                 self._pdb_ready_event.clear()
+
+                # Echo just the command (pdb already outputs its prompt)
+                self.output_buffer.write(f"{command}\n")
 
                 # Send command to debugger
                 self.command_queue.put(command)
@@ -545,7 +769,7 @@ class PdbSession:
                 self.status = SessionStatus.RUNNING
                 self._update_activity()
 
-                # For continue, return immediately without waiting
+                # For non-waiting calls, return immediately
                 if not wait_for_completion:
                     self.logger.log_step_operation(self.session_id, step_type.value, 1,
                                                    {"status": "running", "command": command})
@@ -590,7 +814,7 @@ class PdbSession:
                     "file": self.current_file or current_file,
                     "line": self.current_line or current_line,
                     "function": self.current_function or current_function,
-                    "output": new_output or f"({command})"
+                    "output": new_output or f"(Pdb) {command}"
                 }
 
         except Exception as e:
@@ -952,8 +1176,18 @@ class PdbSession:
 
         Returns current execution state without blocking.
         Use this to poll for when pdb is ready for next command.
+
+        If a background continue completed, returns that result automatically.
         Returns only NEW output since last command was sent.
         """
+        # Check if background continue completed
+        if self._continue_ready_event.is_set() and self._continue_result:
+            result = self._continue_result
+            # Clear for next operation
+            self._continue_result = None
+            self._continue_ready_event.clear()
+            return result
+
         # Check if debug thread died
         if self.debug_thread and not self.debug_thread.is_alive():
             self.status = SessionStatus.TERMINATED

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Proper MCP Server implementation for PDB Gateway."""
+"""Proper MCP Server implementation for PDB Gateway with Hot Module Reloading."""
 
 import asyncio
 import json
 import sys
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 # Add src to path
@@ -15,15 +16,15 @@ print(f"[PDB-MCP] Python executable: {sys.executable}", file=sys.stderr)
 print(f"[PDB-MCP] Python version: {sys.version}", file=sys.stderr)
 print(f"[PDB-MCP] Working directory: {os.getcwd()}", file=sys.stderr)
 
-# Test critical imports that might fail in different environments
-_CRITICAL_IMPORTS = ['pytz', 'numpy', 'pandas', 'pandas_market_calendars']
-for _pkg in _CRITICAL_IMPORTS:
-    try:
-        __import__(_pkg)
-        print(f"[PDB-MCP] {_pkg}: OK", file=sys.stderr)
-    except ImportError as e:
-        print(f"[PDB-MCP] {_pkg}: FAILED - {e}", file=sys.stderr)
-del _CRITICAL_IMPORTS, _pkg
+# Set up Hot Module Reloading
+try:
+    from hmr import setup_hmr
+    _hmr = setup_hmr(Path(__file__).parent)
+    if _hmr:
+        print("[PDB-MCP] HMR enabled - code changes auto-reload!", file=sys.stderr)
+except ImportError:
+    print("[PDB-MCP] HMR not available (install watchdog for auto-reload)", file=sys.stderr)
+    _hmr = None
 
 from src.pdb_gateway.core.session_manager import SessionManager
 from src.pdb_gateway.schemas.simple_schemas import StepType
@@ -50,13 +51,39 @@ except ImportError:
 
 
 class PdbMCPServer:
-    """PDB debugging MCP server."""
-    
+    """PDB debugging MCP server with HMR support."""
+
     def __init__(self):
         self.session_manager = SessionManager()
         if MCP_AVAILABLE:
             self.server = Server("pdb-gateway")
             self._setup_handlers()
+
+        # Register HMR callback to recreate session manager with new code
+        if _hmr:
+            _hmr.add_reload_callback(self._on_hmr_reload)
+
+    def _on_hmr_reload(self):
+        """Called when modules are hot-reloaded."""
+        try:
+            import importlib
+
+            # Reload modules in dependency order (dependencies first)
+            # 1. debugpy_session (no internal deps)
+            # 2. session_manager (depends on debugpy_session)
+            from src.pdb_gateway.core import debugpy_session as ds_module
+            from src.pdb_gateway.core import session_manager as sm_module
+
+            importlib.reload(ds_module)
+            importlib.reload(sm_module)
+
+            # Create new session manager with reloaded code
+            # Note: existing sessions continue using old code until recreated
+            from src.pdb_gateway.core.session_manager import SessionManager as NewSessionManager
+            self.session_manager = NewSessionManager()
+            print("[HMR] Modules reloaded - new sessions use updated code", file=sys.stderr)
+        except Exception as e:
+            print(f"[HMR] Failed to reload: {e}", file=sys.stderr)
     
     def _setup_handlers(self):
         """Set up MCP request handlers."""
@@ -114,14 +141,15 @@ class PdbMCPServer:
                 ),
                 Tool(
                     name="pdb_step",
-                    description="Step through code execution",
+                    description="Step through code execution. All commands return IMMEDIATELY (non-blocking). Use 'next' to step over, 'step' to step into, 'continue' to run to next breakpoint, 'return' to run until function returns. Poll pdb_status or pdb_get_output to see results.",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "session_id": {"type": "string"},
                             "step_type": {
                                 "type": "string",
-                                "enum": ["next", "step", "continue", "until", "return"]
+                                "enum": ["next", "step", "continue", "return"],
+                                "description": "next=step over, step=step into, continue=run to breakpoint, return=run until return"
                             },
                             "count": {"type": "integer"}
                         },
@@ -190,7 +218,7 @@ class PdbMCPServer:
                 ),
                 Tool(
                     name="pdb_status",
-                    description="Poll the current status of a debugging session. Use this to check if execution is running, paused, or terminated. Returns status, current location, and output buffer sizes.",
+                    description="Poll current debugging status. Returns status (running/paused/terminated), current location, and last 10 lines of output. Use pdb_get_output for more lines.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -201,7 +229,7 @@ class PdbMCPServer:
                 ),
                 Tool(
                     name="pdb_get_output",
-                    description="Get output from the debugging session on-demand. Returns the last N lines from the output buffer.",
+                    description="Get output from the streaming buffer. Events stream continuously in background - this retrieves the last N lines. Use frequently to see what's happening.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -227,19 +255,13 @@ class PdbMCPServer:
                 ),
                 Tool(
                     name="pdb_step_until_breakpoint",
-                    description="Step through code line-by-line until a breakpoint is hit or program terminates. Unlike 'continue', this shows output for each line executed. Use 'use_step=true' to step INTO functions, or 'use_step=false' (default) to step OVER functions.",
+                    description="[DEPRECATED] Use pdb_step with step_type='continue' instead - it's now non-blocking. This just calls continue.",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "session_id": {"type": "string"},
-                            "use_step": {
-                                "type": "boolean",
-                                "description": "If true, step INTO functions. If false (default), step OVER functions."
-                            },
-                            "max_steps": {
-                                "type": "integer",
-                                "description": "Maximum steps before stopping (default: 10000)"
-                            }
+                            "use_step": {"type": "boolean"},
+                            "max_steps": {"type": "integer"}
                         },
                         "required": ["session_id"]
                     }
@@ -270,11 +292,13 @@ class PdbMCPServer:
             return f"[{status}] {loc}\n\n{output}"
 
         if tool_name == "pdb_step":
-            status = result.get("status", "unknown")
-            cmd = result.get("command", "?")
-            loc = f"{result.get('file', '?')}:{result.get('line', '?')}"
+            # Show clean pdb output - the output already contains location info
             output = result.get("output", "")
-            return f"[{status}] {cmd} @ {loc}\n\n{output}"
+            status = result.get("status", "unknown")
+            error = result.get("error")
+            if error:
+                return f"[ERROR] {error}"
+            return output or f"[{status}]"
 
         if tool_name == "pdb_start_session":
             sid = result.get("session_id", "?")
@@ -309,13 +333,19 @@ class PdbMCPServer:
             return result.get("error", "interrupt failed")
 
         if tool_name == "pdb_step_until_breakpoint":
-            status = result.get("status", "unknown")
             steps = result.get("steps_executed", 0)
             hit_bp = result.get("hit_breakpoint", False)
+            status = result.get("status", "unknown")
             loc = f"{result.get('file', '?')}:{result.get('line', '?')}"
             output = result.get("output", "")
-            header = f"[{status}] {steps} steps, breakpoint={'HIT' if hit_bp else 'not hit'} @ {loc}"
-            return f"{header}\n\n{output}"
+            # Compact header showing what happened
+            if hit_bp:
+                header = f"BREAKPOINT HIT after {steps} steps @ {loc}"
+            elif status == "terminated":
+                header = f"TERMINATED after {steps} steps"
+            else:
+                header = f"{steps} steps, call again to continue @ {loc}"
+            return f"--- {header} ---\n{output}"
 
         # Fallback: simple key=value format
         lines = []
@@ -403,7 +433,7 @@ class PdbMCPServer:
         return {"breakpoint": f"{args['filename']}:{args['line_number']} {action}"}
     
     async def _step(self, args: dict) -> dict:
-        """Step through code."""
+        """Step through code. All commands return immediately (non-blocking)."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return {"success": False, "error": "Session not found"}
@@ -517,15 +547,15 @@ class PdbMCPServer:
         return {"output": output}
 
     async def _interrupt(self, args: dict) -> dict:
-        """Interrupt running execution."""
+        """Interrupt/pause running execution."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return {"error": "Session not found"}
 
-        result = session.interrupt()
+        result = session.pause()
         if result.get("success"):
-            return {"interrupt": "requested - poll status to confirm"}
-        return {"error": result.get("error", "interrupt failed")}
+            return {"interrupt": "pause requested - poll status to confirm"}
+        return {"error": result.get("error", "pause failed")}
 
     async def _step_until_breakpoint(self, args: dict) -> dict:
         """Step until breakpoint is hit."""
