@@ -605,7 +605,11 @@ class DebugpySession:
             }
 
     def step(self, step_type: StepType, count: int = 1) -> Dict[str, Any]:
-        """Execute a step command. Returns immediately (non-blocking)."""
+        """Execute a step command. Supports count for multiple steps.
+
+        For count > 1 with STEP/NEXT: executes synchronously, waiting for each step.
+        For CONTINUE/RETURN or count=1: returns immediately (non-blocking).
+        """
         try:
             if self.thread_id is None:
                 return {"success": False, "error": "No active thread"}
@@ -622,6 +626,18 @@ class DebugpySession:
             else:
                 return {"success": False, "error": f"Unknown step type: {step_type}"}
 
+            # For continue/return, count doesn't make sense - just execute once
+            if step_type in [StepType.CONTINUE, StepType.RETURN]:
+                count = 1
+
+            # Ensure count is at least 1
+            count = max(1, count)
+
+            # For count > 1, execute steps synchronously
+            if count > 1 and step_type in [StepType.NEXT, StepType.STEP]:
+                return self._step_multiple(command, count)
+
+            # Single step - non-blocking
             self.status = SessionStatus.RUNNING
             self._add_output(f"[{command.upper()}]")
 
@@ -639,6 +655,55 @@ class DebugpySession:
 
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    def _step_multiple(self, command: str, count: int) -> Dict[str, Any]:
+        """Execute multiple steps synchronously, waiting for each to complete."""
+        import time
+
+        outputs = []
+        steps_completed = 0
+
+        for i in range(count):
+            # Check if session terminated
+            if self.status == SessionStatus.TERMINATED:
+                break
+
+            self.status = SessionStatus.RUNNING
+            self._add_output(f"[{command.upper()} {i+1}/{count}]")
+
+            # Send step request
+            self._send_request(command, {"threadId": self.thread_id})
+
+            # Wait for step to complete (stopped event) with timeout
+            timeout = 5.0  # 5 second timeout per step
+            start = time.time()
+            while self.status == SessionStatus.RUNNING:
+                if time.time() - start > timeout:
+                    outputs.append(f"Step {i+1}: timeout waiting for stop")
+                    break
+                time.sleep(0.05)
+
+            if self.status == SessionStatus.PAUSED:
+                steps_completed += 1
+                # Get current location for output
+                loc = f"{self.current_file}:{self.current_line}" if self.current_file else "unknown"
+                outputs.append(f"Step {i+1}: stopped at {loc}")
+            elif self.status == SessionStatus.TERMINATED:
+                outputs.append(f"Step {i+1}: program terminated")
+                break
+
+        self._update_activity()
+
+        return {
+            "success": True,
+            "status": self.status.value if hasattr(self.status, 'value') else str(self.status),
+            "command": command,
+            "steps_requested": count,
+            "steps_completed": steps_completed,
+            "current_file": self.current_file,
+            "current_line": self.current_line,
+            "output": "\n".join(outputs)
+        }
 
     def pause(self) -> Dict[str, Any]:
         """Pause execution."""

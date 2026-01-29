@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proper MCP Server implementation for PDB Gateway with Hot Module Reloading."""
+"""Pro Debugger MCP Server - Professional Python debugging with debugpy (DAP)."""
 
 import asyncio
 import json
@@ -12,18 +12,18 @@ from typing import Any, Dict, List, Optional, Sequence
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
 # Debug diagnostics - output to stderr so they appear in Claude Code logs
-print(f"[PDB-MCP] Python executable: {sys.executable}", file=sys.stderr)
-print(f"[PDB-MCP] Python version: {sys.version}", file=sys.stderr)
-print(f"[PDB-MCP] Working directory: {os.getcwd()}", file=sys.stderr)
+print(f"[PRO-DBG] Python executable: {sys.executable}", file=sys.stderr)
+print(f"[PRO-DBG] Python version: {sys.version}", file=sys.stderr)
+print(f"[PRO-DBG] Working directory: {os.getcwd()}", file=sys.stderr)
 
 # Set up Hot Module Reloading
 try:
     from hmr import setup_hmr
     _hmr = setup_hmr(Path(__file__).parent)
     if _hmr:
-        print("[PDB-MCP] HMR enabled - code changes auto-reload!", file=sys.stderr)
+        print("[PRO-DBG] HMR enabled - code changes auto-reload!", file=sys.stderr)
 except ImportError:
-    print("[PDB-MCP] HMR not available (install watchdog for auto-reload)", file=sys.stderr)
+    print("[PRO-DBG] HMR not available (install watchdog for auto-reload)", file=sys.stderr)
     _hmr = None
 
 from src.pdb_gateway.core.session_manager import SessionManager
@@ -50,13 +50,13 @@ except ImportError:
     MCP_AVAILABLE = False
 
 
-class PdbMCPServer:
-    """PDB debugging MCP server with HMR support."""
+class ProDebuggerMCPServer:
+    """Pro Debugger MCP server with debugpy backend and HMR support."""
 
     def __init__(self):
         self.session_manager = SessionManager()
         if MCP_AVAILABLE:
-            self.server = Server("pdb-gateway")
+            self.server = Server("pro-debugger")
             self._setup_handlers()
 
         # Register HMR callback to recreate session manager with new code
@@ -93,7 +93,7 @@ class PdbMCPServer:
             """List available debugging tools."""
             return [
                 Tool(
-                    name="pdb_start_session",
+                    name="pro_start_session",
                     description="Start a new Python debugging session",
                     inputSchema={
                         "type": "object",
@@ -125,7 +125,7 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_set_breakpoint",
+                    name="pro_set_breakpoint",
                     description="Set or remove a breakpoint",
                     inputSchema={
                         "type": "object",
@@ -140,8 +140,8 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_step",
-                    description="Step through code execution. All commands return IMMEDIATELY (non-blocking). Use 'next' to step over, 'step' to step into, 'continue' to run to next breakpoint, 'return' to run until function returns. Poll pdb_status or pdb_get_output to see results.",
+                    name="pro_step",
+                    description="Step through code execution. All commands return IMMEDIATELY (non-blocking). Use 'next' to step over, 'step' to step into, 'continue' to run to next breakpoint, 'return' to run until function returns. Poll pro_status or pro_get_output to see results.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -157,7 +157,7 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_inspect",
+                    name="pro_inspect",
                     description="Inspect variables or expressions",
                     inputSchema={
                         "type": "object",
@@ -169,8 +169,8 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_execute",
-                    description="Execute arbitrary PDB command",
+                    name="pro_execute",
+                    description="Execute arbitrary debugger command (supports pdb syntax like 'list', 'where', 'p expr')",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -181,12 +181,12 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_list_sessions",
+                    name="pro_list_sessions",
                     description="List all active debugging sessions",
                     inputSchema={"type": "object", "properties": {}}
                 ),
                 Tool(
-                    name="pdb_terminate_session",
+                    name="pro_terminate_session",
                     description="Terminate a debugging session",
                     inputSchema={
                         "type": "object",
@@ -197,8 +197,8 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_watch",
-                    description="Manage watch expressions to track variables step-by-step. Actions: add (add expression to watchlist), remove (remove expression), list (show all watches), clear (remove all watches), values (get current values of all watched expressions). Watch values are also automatically included in pdb_step output.",
+                    name="pro_watch",
+                    description="Manage watch expressions to track variables step-by-step. Actions: add (add expression to watchlist), remove (remove expression), list (show all watches), clear (remove all watches), values (get current values of all watched expressions). Watch values are also automatically included in pro_step output.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -217,8 +217,8 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_status",
-                    description="Poll current debugging status. Returns status (running/paused/terminated), current location, and last 10 lines of output. Use pdb_get_output for more lines.",
+                    name="pro_status",
+                    description="Poll current debugging status. Returns status (running/paused/terminated), current location, and last 10 lines of output. Use pro_get_output for more lines.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -228,7 +228,7 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_get_output",
+                    name="pro_get_output",
                     description="Get output from the streaming buffer. Events stream continuously in background - this retrieves the last N lines. Use frequently to see what's happening.",
                     inputSchema={
                         "type": "object",
@@ -243,7 +243,7 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_interrupt",
+                    name="pro_interrupt",
                     description="Interrupt a running debugging session. Use this to pause execution when the session is in RUNNING state.",
                     inputSchema={
                         "type": "object",
@@ -254,8 +254,8 @@ class PdbMCPServer:
                     }
                 ),
                 Tool(
-                    name="pdb_step_until_breakpoint",
-                    description="[DEPRECATED] Use pdb_step with step_type='continue' instead - it's now non-blocking. This just calls continue.",
+                    name="pro_step_until_breakpoint",
+                    description="[DEPRECATED] Use pro_step with step_type='continue' instead - it's now non-blocking. This just calls continue.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -282,16 +282,16 @@ class PdbMCPServer:
     def _format_result(self, tool_name: str, result: dict) -> str:
         """Format tool result as clean plain text with real newlines."""
         # Tools that primarily return pdb output - show output prominently
-        if tool_name in ("pdb_execute", "pdb_get_output"):
+        if tool_name in ("pro_execute", "pro_get_output"):
             return result.get("output", "(no output)")
 
-        if tool_name == "pdb_status":
+        if tool_name == "pro_status":
             status = result.get("status", "unknown")
             loc = f"{result.get('file', '?')}:{result.get('line', '?')} in {result.get('function', '?')}"
             output = result.get("output", "")
             return f"[{status}] {loc}\n\n{output}"
 
-        if tool_name == "pdb_step":
+        if tool_name == "pro_step":
             # Show clean pdb output - the output already contains location info
             output = result.get("output", "")
             status = result.get("status", "unknown")
@@ -300,39 +300,39 @@ class PdbMCPServer:
                 return f"[ERROR] {error}"
             return output or f"[{status}]"
 
-        if tool_name == "pdb_start_session":
+        if tool_name == "pro_start_session":
             sid = result.get("session_id", "?")
             status = result.get("status", "unknown")
             output = result.get("output", "")
             return f"Session: {sid}\nStatus: {status}\n\n{output}"
 
-        if tool_name == "pdb_inspect":
+        if tool_name == "pro_inspect":
             expr = result.get("expression", "?")
             val = result.get("value", "?")
             typ = result.get("type", "?")
             return f"{expr} = {val}  ({typ})"
 
-        if tool_name == "pdb_set_breakpoint":
+        if tool_name == "pro_set_breakpoint":
             return result.get("breakpoint", "breakpoint set")
 
-        if tool_name == "pdb_list_sessions":
+        if tool_name == "pro_list_sessions":
             return result.get("sessions", "(no sessions)")
 
-        if tool_name == "pdb_terminate_session":
+        if tool_name == "pro_terminate_session":
             return f"Terminated: {result.get('terminated', '?')}"
 
-        if tool_name == "pdb_watch":
+        if tool_name == "pro_watch":
             for key in ("watch", "watches", "values", "error"):
                 if key in result:
                     return result[key]
             return str(result)
 
-        if tool_name == "pdb_interrupt":
+        if tool_name == "pro_interrupt":
             if "interrupt" in result:
                 return result["interrupt"]
             return result.get("error", "interrupt failed")
 
-        if tool_name == "pdb_step_until_breakpoint":
+        if tool_name == "pro_step_until_breakpoint":
             steps = result.get("steps_executed", 0)
             hit_bp = result.get("hit_breakpoint", False)
             status = result.get("status", "unknown")
@@ -355,29 +355,29 @@ class PdbMCPServer:
 
     async def _execute_tool(self, name: str, arguments: dict) -> dict:
         """Execute a debugging tool."""
-        if name == "pdb_start_session":
+        if name == "pro_start_session":
             return await self._start_session(arguments)
-        elif name == "pdb_set_breakpoint":
+        elif name == "pro_set_breakpoint":
             return await self._set_breakpoint(arguments)
-        elif name == "pdb_step":
+        elif name == "pro_step":
             return await self._step(arguments)
-        elif name == "pdb_inspect":
+        elif name == "pro_inspect":
             return await self._inspect(arguments)
-        elif name == "pdb_execute":
+        elif name == "pro_execute":
             return await self._execute_command(arguments)
-        elif name == "pdb_list_sessions":
+        elif name == "pro_list_sessions":
             return await self._list_sessions()
-        elif name == "pdb_terminate_session":
+        elif name == "pro_terminate_session":
             return await self._terminate_session(arguments)
-        elif name == "pdb_watch":
+        elif name == "pro_watch":
             return await self._watch(arguments)
-        elif name == "pdb_status":
+        elif name == "pro_status":
             return await self._status(arguments)
-        elif name == "pdb_get_output":
+        elif name == "pro_get_output":
             return await self._get_output(arguments)
-        elif name == "pdb_interrupt":
+        elif name == "pro_interrupt":
             return await self._interrupt(arguments)
-        elif name == "pdb_step_until_breakpoint":
+        elif name == "pro_step_until_breakpoint":
             return await self._step_until_breakpoint(arguments)
         else:
             raise ValueError(f"Unknown tool: {name}")
@@ -580,8 +580,8 @@ class PdbMCPServer:
                 read_stream,
                 write_stream,
                 InitializationOptions(
-                    server_name="pdb-gateway",
-                    server_version="1.0.0",
+                    server_name="pro-debugger",
+                    server_version="2.0.0",
                     capabilities=ServerCapabilities(
                         tools=ToolsCapability()
                     )
@@ -592,13 +592,13 @@ class PdbMCPServer:
 # Fallback for systems without MCP
 class SimpleMCPServer:
     """Simple fallback server."""
-    
+
     def __init__(self):
         self.session_manager = SessionManager()
-    
+
     async def run(self):
         """Run simple server."""
-        print("[PDB] PDB Gateway (Fallback Mode)")
+        print("[PRO-DBG] Pro Debugger (Fallback Mode)")
         print("[INFO] Available in this session:")
         print("   - Session management")
         print("   - Breakpoint setting")
@@ -618,8 +618,8 @@ class SimpleMCPServer:
 async def main():
     """Main entry point."""
     if MCP_AVAILABLE:
-        print("[START] Starting PDB MCP Server...")
-        server = PdbMCPServer()
+        print("[START] Starting Pro Debugger MCP Server...")
+        server = ProDebuggerMCPServer()
         await server.run()
     else:
         print("[WARN] MCP not available, starting fallback server...")
