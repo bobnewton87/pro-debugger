@@ -235,13 +235,14 @@ class StableMCPServer:
                 ),
                 Tool(
                     name="pdb_step",
-                    description="Step through code execution. Returns immediately (non-blocking).\n\nArgs:\n    session_id: The debugging session ID\n    step_type: One of: next (step over), step (step into), continue (run to breakpoint), return (run until return)\n    count: Number of steps (default 1)",
+                    description="Step through code execution. Returns immediately (non-blocking).\n\nArgs:\n    session_id: The debugging session ID\n    step_type: One of: next (step over), step (step into), continue (run to breakpoint), return (run until return)\n    count: Number of steps (default 1)\n    timeout: Optional max seconds per step. If omitted, waits indefinitely.",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "session_id": {"type": "string"},
                             "step_type": {"type": "string", "enum": ["next", "step", "continue", "return"]},
-                            "count": {"type": "integer", "description": "Number of steps (default 1)"}
+                            "count": {"type": "integer", "description": "Number of steps (default 1)"},
+                            "timeout": {"type": "number", "description": "Optional max seconds per step. If omitted, waits indefinitely."}
                         },
                         "required": ["session_id", "step_type"]
                     }
@@ -325,6 +326,27 @@ class StableMCPServer:
                         "type": "object",
                         "properties": {"session_id": {"type": "string"}},
                         "required": ["session_id"]
+                    }
+                ),
+                Tool(
+                    name="pdb_list_processes",
+                    description="List all processes (main + subprocesses) in a debug session. Shows PID, name, status, focused state, and current location for each process.\n\nArgs:\n    session_id: The debugging session ID",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {"session_id": {"type": "string"}},
+                        "required": ["session_id"]
+                    }
+                ),
+                Tool(
+                    name="pdb_focus_process",
+                    description="Switch debugging focus to a specific process (main or subprocess). After switching, all step/inspect/execute/breakpoint commands operate on the focused process.\n\nArgs:\n    session_id: The debugging session ID\n    pid: Process ID to focus on (from pdb_list_processes output)",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string"},
+                            "pid": {"type": "integer", "description": "Process ID to focus on"}
+                        },
+                        "required": ["session_id", "pid"]
                     }
                 ),
             ]

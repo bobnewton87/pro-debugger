@@ -67,6 +67,10 @@ class PdbHandler:
                 return self._watch(args)
             elif name == "pdb_interrupt":
                 return self._interrupt(args)
+            elif name == "pdb_list_processes":
+                return self._list_processes(args)
+            elif name == "pdb_focus_process":
+                return self._focus_process(args)
             else:
                 return f"Unknown tool: {name}"
         except Exception as e:
@@ -109,12 +113,14 @@ Status: {status}
 {output}"""
 
     def _set_breakpoint(self, args: dict) -> str:
-        """Set or remove breakpoint."""
+        """Set or remove breakpoint. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
-        session.set_breakpoint(
+        # Route to focused process
+        focused = session.get_focused_session()
+        focused.set_breakpoint(
             filename=args["filename"],
             line_number=args["line_number"],
             condition=args.get("condition"),
@@ -125,13 +131,16 @@ Status: {status}
         return f"Breakpoint {action}: {args['filename']}:{args['line_number']}"
 
     def _step(self, args: dict) -> str:
-        """Step through code."""
+        """Step through code. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
+        # Route to focused process
+        focused = session.get_focused_session()
         step_type = StepType(args["step_type"])
-        result = session.step(step_type, args.get("count", 1))
+        timeout = args.get("timeout")  # Optional, defaults to None (indefinite)
+        result = focused.step(step_type, args.get("count", 1), timeout=timeout)
 
         if result.get("error"):
             return f"Error: {result['error']}"
@@ -139,12 +148,14 @@ Status: {status}
         return result.get("output", f"[{result.get('status', 'unknown')}]")
 
     def _status(self, args: dict) -> str:
-        """Get session status."""
+        """Get session status. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
-        result = session.get_status()
+        # Route to focused process
+        focused = session.get_focused_session()
+        result = focused.get_status()
         status = result.get("status", "unknown")
         file = result.get("file", "?")
         line = result.get("line", "?")
@@ -154,18 +165,25 @@ Status: {status}
         # Format with short filename
         short_file = Path(file).name if file != "?" else "?"
 
+        # Add focus indicator if viewing a subprocess
+        focus_info = ""
+        if session._focused_pid is not None:
+            focus_info = f"\nFOCUS: subprocess PID={session._focused_pid}"
+
         return f"""STATUS: {status}
-LOCATION: {short_file}:{line} in {func}()
+LOCATION: {short_file}:{line} in {func}(){focus_info}
 
 {output}"""
 
     def _inspect(self, args: dict) -> str:
-        """Inspect variable."""
+        """Inspect variable. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
-        result = session.inspect(args["expression"])
+        # Route to focused process
+        focused = session.get_focused_session()
+        result = focused.inspect(args["expression"])
         expr = result.get("expression", args["expression"])
         value = result.get("value", "?")
         typ = result.get("type_name", "?")
@@ -173,22 +191,26 @@ LOCATION: {short_file}:{line} in {func}()
         return f"{expr} = {value}  ({typ})"
 
     def _execute(self, args: dict) -> str:
-        """Execute PDB command."""
+        """Execute PDB command. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
-        result = session.execute_command(args["command"])
+        # Route to focused process
+        focused = session.get_focused_session()
+        result = focused.execute_command(args["command"])
         return result.get("output", "(no output)")
 
     def _get_output(self, args: dict) -> str:
-        """Get output from session."""
+        """Get output from session. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
+        # Route to focused process
+        focused = session.get_focused_session()
         lines = args.get("lines", 30)
-        return session.tail(lines) or "(no output)"
+        return focused.tail(lines) or "(no output)"
 
     def _list_sessions(self) -> str:
         """List all sessions."""
@@ -207,39 +229,41 @@ LOCATION: {short_file}:{line} in {func}()
         return f"Terminated: {args['session_id'][:8]}..."
 
     def _watch(self, args: dict) -> str:
-        """Manage watch expressions."""
+        """Manage watch expressions. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
+        # Route to focused process
+        focused = session.get_focused_session()
         action = args["action"]
         expression = args.get("expression")
 
         if action == "add":
             if not expression:
                 return "Error: Expression required"
-            session.add_watch(expression)
+            focused.add_watch(expression)
             return f"Watch added: {expression}"
 
         elif action == "remove":
             if not expression:
                 return "Error: Expression required"
-            session.remove_watch(expression)
+            focused.remove_watch(expression)
             return f"Watch removed: {expression}"
 
         elif action == "list":
-            result = session.list_watches()
+            result = focused.list_watches()
             watches = result.get("watches", [])
             if not watches:
                 return "(no watches)"
             return ", ".join(w.get("expression", "?") for w in watches)
 
         elif action == "clear":
-            result = session.clear_watches()
+            result = focused.clear_watches()
             return f"Cleared {result.get('cleared_count', 0)} watches"
 
         elif action == "values":
-            result = session.get_watch_values()
+            result = focused.get_watch_values()
             values = result.get("values", {})
             if not values:
                 return "(no watches)"
@@ -248,12 +272,48 @@ LOCATION: {short_file}:{line} in {func}()
         return f"Unknown action: {action}"
 
     def _interrupt(self, args: dict) -> str:
-        """Interrupt running session."""
+        """Interrupt running session. Routes through focused session."""
         session = self.session_manager.get_session(args["session_id"])
         if not session:
             return "Error: Session not found"
 
-        result = session.pause()
+        # Route to focused process
+        focused = session.get_focused_session()
+        result = focused.pause()
         if result.get("success"):
             return "Pause requested - check status"
         return f"Error: {result.get('error', 'failed')}"
+
+    def _list_processes(self, args: dict) -> str:
+        """List all processes (main + subprocesses) in a debug session."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return "Error: Session not found"
+
+        processes = session.list_processes()
+        lines = []
+        for p in processes:
+            marker = ">>>" if p["focused"] else "   "
+            lines.append(f"{marker} PID={p['pid']} | {p['name']} | {p['status']} | {p['location']}")
+
+        return "\n".join(lines) or "(no processes)"
+
+    def _focus_process(self, args: dict) -> str:
+        """Switch debugging focus to a specific process."""
+        session = self.session_manager.get_session(args["session_id"])
+        if not session:
+            return "Error: Session not found"
+
+        pid = args.get("pid")
+        if pid is None:
+            return "Error: pid is required"
+
+        result = session.focus_process(pid)
+        if result.get("success"):
+            msg = result["message"]
+            if "location" in result:
+                msg += f"\nLocation: {result['location']}"
+            if "status" in result:
+                msg += f"\nStatus: {result['status']}"
+            return msg
+        return f"Error: {result.get('error', 'unknown')}"
