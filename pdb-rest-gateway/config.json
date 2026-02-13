@@ -1,0 +1,9 @@
+{
+  "session_logs": {
+    "enabled": true,
+    "log_directory": "~/.claude/servers/pro-debugger/session-logs",
+    "retention_days": 7,
+    "max_log_size_mb": 100,
+    "max_total_size_mb": 500
+  }
+}

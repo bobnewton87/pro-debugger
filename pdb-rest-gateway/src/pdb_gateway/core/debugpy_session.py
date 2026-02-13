@@ -33,6 +33,7 @@ from enum import Enum
 
 from ..schemas.simple_schemas import SessionStatus, StepType
 from .debug_logger import get_logger
+from .session_file_logger import SessionFileLogger
 
 
 class DAP:
@@ -306,6 +307,9 @@ class DebugpySession:
         self._focused_pid: Optional[int] = None  # None = main process
         self._child_sessions: Dict[int, 'DebugpySession'] = {}  # pid -> child session
         self._main_pid: Optional[int] = None  # PID of main debuggee process
+
+        # Persistent per-session log file (writes ALL output to disk)
+        self.file_logger = SessionFileLogger(session_id, target_file)
 
         self.logger.log_session_created(session_id, target_file, self.working_directory)
 
@@ -807,17 +811,21 @@ class DebugpySession:
                 self._response_events[seq].set()
 
     def _add_event(self, event_type: str, body: dict):
-        """Add an event to the buffer."""
+        """Add an event to the buffer and persistent log file."""
         event = DebugEvent(event_type=event_type, body=body)
         with self._event_lock:
             self.event_buffer.append(event)
+        # Also write to persistent session log
+        self.file_logger.write_event(event_type, body)
 
     def _add_output(self, text: str):
-        """Add output text to the buffer."""
+        """Add output text to the buffer and persistent log file."""
         with self._output_lock:
             for line in text.split('\n'):
                 if line:
                     self.output_buffer.append(line)
+        # Also write to persistent session log
+        self.file_logger.write(text)
 
     def _update_location_from_stop(self):
         """Update current location after a stop event and show source context."""
@@ -1244,19 +1252,26 @@ class DebugpySession:
                     self.adapter_process.terminate()
                     self.adapter_process.wait(timeout=5)
                 except Exception:
-                    pass
+                    # Force kill if terminate/wait didn't work
+                    try:
+                        self.adapter_process.kill()
+                    except Exception:
+                        pass
 
             self.status = SessionStatus.TERMINATED
             self.logger.log_session_terminated(self.session_id, "manual")
+            self.file_logger.close()
 
             return {
                 "success": True,
                 "message": "Session terminated",
+                "log_file": str(self.file_logger.log_path) if self.file_logger.log_path else None,
                 "session_id": self.session_id
             }
 
         except Exception as e:
             self.status = SessionStatus.TERMINATED
+            self.file_logger.close()
             return {
                 "success": False,
                 "message": f"Error terminating: {str(e)}",
@@ -1274,6 +1289,7 @@ class DebugpySession:
             "current_function": self.current_function,
             "created_at": self.created_at,
             "last_activity": self.last_activity,
+            "log_file": str(self.file_logger.log_path) if self.file_logger.log_path else None,
         }
         # Include subprocess count if any
         if self._child_sessions:
