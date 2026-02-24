@@ -38,6 +38,7 @@ session_*_log.json
 # OS
 .DS_Store
 Thumbs.db
+*.stackdump
 
 # Temporary files
 *.tmp

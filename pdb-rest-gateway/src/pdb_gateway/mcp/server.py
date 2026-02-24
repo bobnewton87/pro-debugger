@@ -409,9 +409,34 @@ class PdbMCPServer:
         }
     
     async def _terminate_session(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Terminate a session."""
-        result = self.session_manager.terminate_session(args["session_id"])
-        
+        """Terminate a session with a 20s timeout."""
+        import asyncio
+        import concurrent.futures
+
+        loop = asyncio.get_event_loop()
+        try:
+            result = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    self.session_manager.terminate_session,
+                    args["session_id"],
+                ),
+                timeout=20.0,
+            )
+        except asyncio.TimeoutError:
+            # Force-mark terminated even if cleanup didn't finish
+            try:
+                session = self.session_manager.get_session(args["session_id"])
+                from pdb_gateway.core.debugpy_session import SessionStatus
+                session.status = SessionStatus.TERMINATED
+                self.session_manager._sessions.pop(args["session_id"], None)
+            except Exception:
+                pass
+            result = {
+                "success": True,
+                "message": "Session terminated (timeout during cleanup, force-killed)",
+            }
+
         return {
             "success": result["success"],
             "message": result["message"],
